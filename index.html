@@ -473,16 +473,56 @@ const pctFmt = (a,b) => b ? ((a/b)*100).toFixed(2)+'%' : '—';
 function showError(m){ const b=document.getElementById('error-box'); b.textContent='⚠ '+m; b.style.display='block'; hideLoader(); }
 function hideLoader(){ const l=document.getElementById('loader'); l.classList.add('hidden'); setTimeout(()=>l.remove(),600); }
 function revealCards(){ document.querySelectorAll('.fade-in').forEach((el,i)=>setTimeout(()=>el.classList.add('visible'),i*85)); }
-function parseMonto(s){ return parseFloat((s||'').replace(/[^0-9.,-]/g,'').replace(',','.')) || 0; }
-function parseDMY(s){ const p=(s||'').trim().split('/'); return p.length===3?{day:+p[0],month:+p[1],year:+p[2]}:null; }
-
-function parseCSV(url, skipRows=1){
-  return fetch(url).then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.text(); })
-    .then(txt=>{
-      const lines=txt.split('\n');
-      for(let i=0;i<skipRows;i++) lines.shift();
-      return new Promise(res=>Papa.parse(lines.join('\n'),{header:true,skipEmptyLines:true,complete:({data})=>res(data)}));
+function parseMonto(value){
+  let s=String(value ?? '').trim().replace(/[^\d.,-]/g,'');
+  if(!s) return 0;
+  const comma=s.lastIndexOf(','), dot=s.lastIndexOf('.');
+  if(comma>=0 && dot>=0){
+    const decimal=comma>dot?',':'.';
+    s=s.replace(decimal===','?/\./g:/,/g,'').replace(decimal,'.');
+  } else if(comma>=0){
+    s=s.replace(/,/g,'.');
+  } else if((s.match(/\./g)||[]).length>1){
+    const pos=s.lastIndexOf('.'); s=s.slice(0,pos).replace(/\./g,'')+s.slice(pos);
+  }
+  const n=Number(s); return Number.isFinite(n)?n:0;
+}
+function parseDMY(value){
+  const s=String(value ?? '').trim();
+  let m=s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s|$)/);
+  let day,month,year;
+  if(m){ [,day,month,year]=m.map((v,i)=>i?Number(v):v); }
+  else {
+    m=s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s]|$)/);
+    if(!m) return null;
+    year=Number(m[1]); month=Number(m[2]); day=Number(m[3]);
+  }
+  const d=new Date(year,month-1,day);
+  return d.getFullYear()===year && d.getMonth()===month-1 && d.getDate()===day ? {day,month,year}:null;
+}
+function normalizeHeader(value){
+  return String(value ?? '').replace(/^\uFEFF/,'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().toLowerCase();
+}
+function parseCSV(url){
+  return fetch(url,{cache:'no-store'}).then(r=>{
+    if(!r.ok) throw new Error('Error HTTP '+r.status+' al leer transacciones');
+    return r.text();
+  }).then(txt=>{
+    const parsed=Papa.parse(txt,{header:false,skipEmptyLines:true});
+    const rows=parsed.data;
+    const headerIdx=rows.findIndex(row=>{
+      const h=row.map(normalizeHeader);
+      return h.includes('dia') && h.includes('concepto') && h.includes('categoria') && h.includes('monto');
     });
+    if(headerIdx<0) throw new Error('No se encontraron las columnas Día, Concepto, Categoría y Monto en el CSV publicado');
+    const headers=rows[headerIdx].map(v=>String(v??'').trim().replace(/^\uFEFF/,''));
+    return rows.slice(headerIdx+1).map(row=>Object.fromEntries(headers.map((h,i)=>[h,String(row[i]??'').trim()])))
+      .filter(row=>Object.values(row).some(v=>v!==''));
+  });
+}
+function field(row, names){
+  const key=Object.keys(row).find(k=>names.includes(normalizeHeader(k)));
+  return key===undefined?'':String(row[key]??'').trim();
 }
 
 function parseBudgetCSV(url){
@@ -729,7 +769,7 @@ function applyDayFilter(day){
 }
 
 /* ── MAIN ── */
-Promise.all([parseCSV(CSV_TX,1), parseBudgetCSV(CSV_BUD)])
+Promise.all([parseCSV(CSV_TX), parseBudgetCSV(CSV_BUD)])
   .then(([rawTx, rawBud])=>{
 
     /* DATE */
@@ -751,20 +791,26 @@ Promise.all([parseCSV(CSV_TX,1), parseBudgetCSV(CSV_BUD)])
     });
 
     /* TRANSACTIONS — parse all, then split */
-    const allTxParsed = rawTx.map(r=>({
-      fechaRaw:(r['Día']||r['Dia']||r['Fecha']||'').trim(),
-      dmy: parseDMY((r['Día']||r['Dia']||r['Fecha']||'').trim()),
-      detalle:(r['Concepto']||r['Detalle']||'').trim(),
-      categoria:(r['Categoría']||r['Categoria']||'').trim(),
-      monto:parseMonto(r['Monto'])
-    })).filter(r=>r.monto>0 && r.dmy);
+    const allTxParsed = rawTx.map(r=>{
+      const fechaRaw=field(r,['dia','fecha']);
+      return {
+        fechaRaw, dmy:parseDMY(fechaRaw),
+        detalle:field(r,['concepto','detalle']),
+        categoria:field(r,['categoria']),
+        monto:parseMonto(field(r,['monto']))
+      };
+    }).filter(r=>r.monto>0 && r.dmy);
+    console.info('FinanceOS: filas CSV:',rawTx.length,'transacciones válidas:',allTxParsed.length);
 
     // Current month only → monthly tab
     allTxGlobal = allTxParsed.filter(r=>r.dmy.month===curMonth && r.dmy.year===curYear);
     // All years → historical tab
     allTxAll = allTxParsed;
 
-    if(!allTxGlobal.length){ showError('No transactions found for '+MONTHS_ES[curMonth-1]+' '+curYear+'.'); return; }
+    if(!allTxGlobal.length){
+      const msg=allTxParsed.length ? 'No hay transacciones para '+MONTHS_ES[curMonth-1]+' '+curYear+'. Se encontraron '+allTxParsed.length+' transacciones de otros meses.' : 'El CSV se descargó, pero ninguna fila tiene fecha e importe válidos. Revisa la consola del navegador.';
+      const box=document.getElementById('error-box'); box.textContent='⚠ '+msg; box.style.display='block';
+    }
 
     totalGlobal = allTxGlobal.reduce((s,r)=>s+r.monto,0);
     const byCat={};
@@ -944,7 +990,7 @@ Promise.all([parseCSV(CSV_TX,1), parseBudgetCSV(CSV_BUD)])
     hideLoader();
     revealCards();
   })
-  .catch(err=>{ console.error(err); showError('Error loading data. Check your connection and that the sheets are public.'); });
+  .catch(err=>{ console.error(err); showError('Error al cargar datos: '+err.message+'. Verifica que ambas hojas estén publicadas como CSV.'); });
 
 /* ── TAB SWITCHER ── */
 let histBuilt = false;
